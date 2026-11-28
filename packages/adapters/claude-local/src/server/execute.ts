@@ -1156,7 +1156,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const parsedIsError = asBoolean(parsed.is_error, false);
     const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
     const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
-    const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
+    // Terminal-result cleanup: when the runner SIGTERMs the process group after
+    // the final result JSON was already observed (unmanaged background task, e.g.
+    // a detached `git push` still holding the pipe), the CLI exits 143 even though
+    // the model turn completed successfully. Treat that as success: the result is
+    // authoritative, the kill was the runner's own cleanup, not a model failure.
+    // See the run-disposition seam below — errorMessage is nulled and exitCode
+    // normalized to 0 when the cleanup evidence confirms a terminal result was seen.
+    const terminalCleanup = parseObject(proc.terminalResultCleanup);
+    const terminalResultSeen =
+      asBoolean(terminalCleanup.stopped, false) && asBoolean(terminalCleanup.terminalResultSeen, false);
+    const normalizedExitCode = parsedSucceeded && terminalResultSeen ? 0 : proc.exitCode;
+    const failed = !parsedSucceeded && ((normalizedExitCode ?? 0) !== 0 || parsedIsError);
     // Validate-before-persist guard: never persist a sessionId whose transcript
     // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
     // session id; if the last entry contains a non-`msg_`-prefixed
@@ -1268,8 +1279,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     };
 
     return {
-      exitCode: proc.exitCode,
-      signal: proc.signal,
+      exitCode: normalizedExitCode,
+      signal: parsedSucceeded && terminalResultSeen ? null : proc.signal,
       timedOut: false,
       usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
       errorMessage,
